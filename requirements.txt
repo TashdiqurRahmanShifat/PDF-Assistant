@@ -1,5 +1,6 @@
 python-dotenv
-youtube-transcript-api
+PyPDF2
+langdetect
 langchain-text-splitters
 langchain-huggingface
 langchain-google-genai

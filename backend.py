@@ -1,8 +1,8 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-import re
+import os
 from dotenv import load_dotenv
-from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled 
+from PyPDF2 import PdfReader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -11,6 +11,9 @@ from langchain_core.prompts import PromptTemplate
 from langchain_core.runnables import RunnableParallel, RunnablePassthrough, RunnableLambda
 from langchain_core.output_parsers import StrOutputParser
 from googletrans import Translator
+from langdetect import detect        
+import hashlib
+import time
 
 load_dotenv()
 
@@ -18,101 +21,76 @@ app = Flask(__name__)
 CORS(app)
 
 # Store chains in memory so we don't have to re-process
-video_chains = {}
+pdf_chains = {}
 
-def extract_video_id(url):
-    """Extract video ID from various YouTube URL formats"""
-    patterns = [
-        r'(?:v=|\/)([0-9A-Za-z_-]{11}).*',
-        r'(?:embed\/)([0-9A-Za-z_-]{11})',
-        r'^([0-9A-Za-z_-]{11})$'
-    ]
-    
-    for pattern in patterns:
-        match = re.search(pattern, url)
-        if match:
-            return match.group(1) # Return the video ID
-    return None
+# Make uploads folder if it doesn't exist
+UPLOAD_FOLDER = 'uploads'
+if not os.path.exists(UPLOAD_FOLDER):
+    os.makedirs(UPLOAD_FOLDER)
 
-def fetch_transcript(video_id):
-    """Fetch transcript and translate if needed"""
+def extract_text_from_pdf(pdf_path):
+    """Extract text from PDF and translate if needed"""
     try:
-        api = YouTubeTranscriptApi()
+        # Load PDF using PyPDF2
+        reader = PdfReader(pdf_path)
+        pages = [page.extract_text() for page in reader.pages]
         
-        # Try to fetch English transcript first
+        # Extract text from pages
+        page_texts = [text for text in pages if text.strip()]
+        
+        if not page_texts:
+            raise Exception("No text found in PDF")
+        
+        # Combine all pages
+        full_text = " ".join(page_texts)
+        
+        # Detect language
         try:
-            transcript_list = api.fetch(video_id, ["en"])
-            print("Using English transcript")
-            language_used = "en"
+            detected_lang = detect(full_text[:1000])  # Detect from first 1000 chars
+            print(f"Detected language: {detected_lang}")
         except:
-            # If English not available, fetch any available transcript
-            print("English transcript not available. Fetching available transcript...")
-            
-            # Try common language codes
-            languages_to_try = ["hi", "es", "fr", "de", "pt", "ja", "ko", "zh-Hans", "zh-Hant", "ar", "ru"]
-            transcript_list = None
-            language_used = None
-            
-            for lang in languages_to_try:
-                try:
-                    transcript_list = api.fetch(video_id, [lang])
-                    print(f"Found transcript in language: {lang}")
-                    language_used = lang
-                    break
-                except:
-                    continue
-            
-            if transcript_list is None:
-                raise TranscriptsDisabled("No transcripts available in supported languages")
-            
-            # Translate to English
+            detected_lang = "unknown"
+        
+        if detected_lang != "en":
             print("Translating to English...")
             translator = Translator()
             
-            # Batch translate
-            batch_size = 50
-            total = len(transcript_list)
-            
-            for i in range(0, total, batch_size):
-                batch = transcript_list[i:i+batch_size]
+            # Translate page by page
+            translated_pages = []
+            for page_text in page_texts:
+                # Split into chunks
+                max_chunk_size = 4000
+                chunks = [page_text[i:i+max_chunk_size] for i in range(0, len(page_text), max_chunk_size)]
                 
-                # Combine batch texts
-                batch_texts = [chunk.text for chunk in batch]
-                combined_text = " [SEP] ".join(batch_texts)
+                translated_chunks = []
+                for chunk in chunks:
+                    try:
+                        translated = translator.translate(chunk, dest='en')
+                        translated_chunks.append(translated.text)
+                    except:
+                        # Fallback to original if translation fails
+                        translated_chunks.append(chunk)
                 
-                try:
-                    # Translate combined text
-                    translated = translator.translate(combined_text, dest='en')
-                    translated_texts = translated.text.split(" [SEP] ")
-                    
-                    # Assign back to chunks
-                    for j, chunk in enumerate(batch):
-                        if j < len(translated_texts):
-                            chunk.text = translated_texts[j]
-                except:
-                    # Fallback to individual translation for this batch
-                    for chunk in batch:
-                        try:
-                            translated = translator.translate(chunk.text, dest='en')
-                            chunk.text = translated.text
-                        except:
-                            pass
+                translated_pages.append(" ".join(translated_chunks))
             
+            full_text = " ".join(translated_pages)
             print("Translation complete")
+            language_used = detected_lang
+        else:
+            print("Using English text")
+            language_used = "en"
         
-        # Convert it into plain text
-        transcript = " ".join(chunk.text for chunk in transcript_list)
-        return transcript, language_used
+        return full_text, language_used, page_texts
         
     except Exception as e:
-        print(f"Error fetching transcript: {e}")
+        print(f"Error extracting text from PDF: {e}")
         raise e
 
-def create_rag_chain(transcript):
-    """Create the RAG chain from transcript"""
+def create_rag_chain(text):
+    """Create the RAG chain from PDF text"""
     # Split text
     splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
-    chunks = splitter.create_documents([transcript])
+    chunks = splitter.create_documents([text])
     
     # Create embeddings and vector store
     embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
@@ -128,7 +106,7 @@ def create_rag_chain(transcript):
     prompt = PromptTemplate(
         template="""
           You are a helpful assistant.
-          Answer based on the provided transcript context.
+          Answer based on the provided PDF document context.
           For summary questions, use all the context provided to give a comprehensive answer.
           If the context is insufficient for specific details, just say you don't know those specific details.
 
@@ -153,45 +131,49 @@ def create_rag_chain(transcript):
     
     return main_chain
 
-@app.route('/api/load-video', methods=['POST'])
-def load_video():
-    """Load video and process transcript"""
+@app.route('/api/upload-pdf', methods=['POST'])
+def upload_pdf():
+    """Upload and process PDF"""
     try:
-        data = request.json
-        video_url = data.get('videoUrl', '')
+        if 'file' not in request.files:
+            return jsonify({'error': 'No file uploaded'}), 400
         
-        if not video_url:
-            return jsonify({'error': 'Video URL is required'}), 400
+        file = request.files['file']
         
-        # Extract video ID
-        video_id = extract_video_id(video_url)
-        if not video_id:
-            return jsonify({'error': 'Invalid YouTube URL or Video ID'}), 400
+        if file.filename == '':
+            return jsonify({'error': 'No file selected'}), 400
         
-        # Check if already loaded
-        if video_id in video_chains:
-            return jsonify({
-                'success': True,
-                'videoId': video_id,
-                'message': 'Video already loaded',
-                'cached': True
-            })
+        if not file.filename.endswith('.pdf'):
+            return jsonify({'error': 'Only PDF files are allowed'}), 400
         
-        # Fetch transcript
-        transcript, language = fetch_transcript(video_id)
+        # Generate unique ID for this PDF
+        pdf_id = hashlib.md5(f"{file.filename}{time.time()}".encode()).hexdigest()
+        
+        # Save file
+        file_path = os.path.join(UPLOAD_FOLDER, f"{pdf_id}.pdf")
+        file.save(file_path)
+        
+        # Extract text
+        text, language, page_texts = extract_text_from_pdf(file_path)
         
         # Create RAG chain
-        chain = create_rag_chain(transcript)
+        chain = create_rag_chain(text)
         
         # Store in memory
-        video_chains[video_id] = chain
+        pdf_chains[pdf_id] = {
+            'chain': chain,
+            'filename': file.filename,
+            'pages': len(page_texts)
+        }
         
         return jsonify({
             'success': True,
-            'videoId': video_id,
+            'pdfId': pdf_id,
+            'filename': file.filename,
             'language': language,
-            'transcriptLength': len(transcript),
-            'message': 'Video loaded successfully'
+            'pages': len(page_texts),
+            'textLength': len(text),
+            'message': 'PDF uploaded and processed successfully'
         })
         
     except Exception as e:
@@ -199,21 +181,21 @@ def load_video():
 
 @app.route('/api/ask-question', methods=['POST'])
 def ask_question():
-    """Answer question about the video"""
+    """Answer question about the PDF"""
     try:
         data = request.json
-        video_id = data.get('videoId', '')
+        pdf_id = data.get('pdfId', '')
         question = data.get('question', '')
         
-        if not video_id or not question:
-            return jsonify({'error': 'Video ID and question are required'}), 400
+        if not pdf_id or not question:
+            return jsonify({'error': 'PDF ID and question are required'}), 400
         
-        # Check if video is loaded
-        if video_id not in video_chains:
-            return jsonify({'error': 'Video not loaded. Please load the video first.'}), 400
+        # Check if PDF is loaded
+        if pdf_id not in pdf_chains:
+            return jsonify({'error': 'PDF not loaded. Please upload a PDF first.'}), 400
         
         # Get answer
-        chain = video_chains[video_id]
+        chain = pdf_chains[pdf_id]['chain']
         answer = chain.invoke(question)
         
         return jsonify({

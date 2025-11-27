@@ -5,8 +5,9 @@ import './App.css';
 const API_URL = 'http://localhost:5000/api';
 
 function App() {
-  const [videoUrl, setVideoUrl] = useState('');
-  const [videoId, setVideoId] = useState('');
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [pdfId, setPdfId] = useState('');
+  const [pdfInfo, setPdfInfo] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [question, setQuestion] = useState('');
@@ -14,25 +15,40 @@ function App() {
   const [loadingAnswer, setLoadingAnswer] = useState(false);
   const [successMessage, setSuccessMessage] = useState('');
 
-  const handleLoadVideo = async () => {
-    if (!videoUrl.trim()) {
-      setError('Please enter a YouTube URL');
+  const handleFileChange = (e) => {
+    setSelectedFile(e.target.files[0]);
+    setError('');
+  };
+
+  const handleUploadPDF = async () => {
+    if (!selectedFile) {
+      setError('Please select a PDF file');
       return;
     }
 
     setLoading(true);
     setError('');
 
+    const formData = new FormData();
+    formData.append('file', selectedFile);
+
     try {
-      const response = await axios.post(`${API_URL}/load-video`, {
-        videoUrl: videoUrl
+      const response = await axios.post(`${API_URL}/upload-pdf`, formData, {
+        headers: {
+          'Content-Type': 'multipart/form-data'
+        }
       });
 
       if (response.data.success) {
-        setVideoId(response.data.videoId);
+        setPdfId(response.data.pdfId);
+        setPdfInfo({
+          filename: response.data.filename,
+          pages: response.data.pages,
+          language: response.data.language
+        });
         setError('');
         setMessages([]);
-        setSuccessMessage(`Video loaded successfully! ${response.data.cached ? '(Cached)' : ''}`);
+        setSuccessMessage('PDF uploaded and processed successfully!');
         
         // Clear success message after 3 seconds
         setTimeout(() => {
@@ -40,8 +56,9 @@ function App() {
         }, 3000);
       }
     } catch (err) {
-      setError(err.response?.data?.error || 'Failed to load video');
-      setVideoId('');
+      setError(err.response?.data?.error || 'Failed to upload PDF');
+      setPdfId('');
+      setPdfInfo(null);
     } finally {
       setLoading(false);
     }
@@ -54,8 +71,8 @@ function App() {
       return;
     }
 
-    if (!videoId) {
-      setError('Please load a video first');
+    if (!pdfId) {
+      setError('Please upload a PDF first');
       return;
     }
 
@@ -68,7 +85,7 @@ function App() {
 
     try {
       const response = await axios.post(`${API_URL}/ask-question`, {
-        videoId: videoId,
+        pdfId: pdfId,
         question: question
       });
 
@@ -93,9 +110,10 @@ function App() {
     setError('');
   };
 
-  const clearVideo = () => {
-    setVideoId('');
-    setVideoUrl('');
+  const clearPDF = () => {
+    setPdfId('');
+    setSelectedFile(null);
+    setPdfInfo(null);
     setMessages([]);
     setError('');
     setSuccessMessage('');
@@ -106,27 +124,27 @@ function App() {
     <div className="App">
       <div className="container">
         <header className="header">
-          <h1>🎥 YouTube Video Q&A</h1>
-          <p>Ask questions about any YouTube video using AI</p>
+          <h1>📄 PDF Document Q&A</h1>
+          <p>Upload a PDF and ask questions about its content using AI</p>
         </header>
 
         <div className="main-content">
           <div className="sidebar">
-            <h2>Load Video</h2>
+            <h2>Upload PDF</h2>
             <div className="input-group">
               <input
-                type="text"
-                placeholder="Enter YouTube URL..."
-                value={videoUrl}
-                onChange={(e) => setVideoUrl(e.target.value)}
+                type="file"
+                accept=".pdf"
+                onChange={handleFileChange}
                 disabled={loading}
+                style={{ marginBottom: '10px' }}
               />
               <button 
-                onClick={handleLoadVideo} 
-                disabled={loading}
+                onClick={handleUploadPDF} 
+                disabled={loading || !selectedFile}
                 className="primary-btn"
               >
-                {loading ? 'Loading...' : 'Load Video'}
+                {loading ? 'Processing...' : 'Upload PDF'}
               </button>
             </div>
 
@@ -136,27 +154,20 @@ function App() {
               </div>
             )}
 
-            {videoId && (
+            {pdfInfo && (
               <div className="video-preview">
-                <h3>Current Video</h3>
-                <div className="video-container">
-                  <iframe
-                    width="100%"
-                    height="200"
-                    src={`https://www.youtube.com/embed/${videoId}`}
-                    title="YouTube video player"
-                    frameBorder="0"
-                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                    allowFullScreen
-                  ></iframe>
+                <h3>Current PDF</h3>
+                <div style={{ padding: '15px', backgroundColor: '#f5f5f5', borderRadius: '5px' }}>
+                  <p style={{ margin: '5px 0' }}><strong>Filename:</strong> {pdfInfo.filename}</p>
+                  <p style={{ margin: '5px 0' }}><strong>Pages:</strong> {pdfInfo.pages}</p>
+                  <p style={{ margin: '5px 0' }}><strong>Language:</strong> {pdfInfo.language}</p>
                 </div>
-                <p className="video-id">Video ID: {videoId}</p>
                 <button 
-                  onClick={clearVideo}
+                  onClick={clearPDF}
                   className="secondary-btn"
                   style={{ width: '100%', marginTop: '10px' }}
                 >
-                  Clear Video
+                  Clear PDF
                 </button>
               </div>
             )}
@@ -169,14 +180,14 @@ function App() {
           </div>
 
           <div className="chat-area">
-            {!videoId ? (
+            {!pdfId ? (
               <div className="welcome-message">
                 <h2>Welcome! 👋</h2>
                 <p>To get started:</p>
                 <ol>
-                  <li>Enter a YouTube URL in the sidebar</li>
-                  <li>Click "Load Video" to process the transcript</li>
-                  <li>Ask questions about the video content</li>
+                  <li>Select a PDF file from your computer</li>
+                  <li>Click "Upload PDF" to process the document</li>
+                  <li>Ask questions about the PDF content</li>
                 </ol>
               </div>
             ) : (
@@ -203,7 +214,7 @@ function App() {
                 <form onSubmit={handleAskQuestion} className="input-area">
                   <input
                     type="text"
-                    placeholder="Ask a question about the video..."
+                    placeholder="Ask a question about the PDF..."
                     value={question}
                     onChange={(e) => setQuestion(e.target.value)}
                     disabled={loadingAnswer}
